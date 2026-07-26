@@ -1,0 +1,453 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# tbrew: A hybrid Homebrew/APT client for Termux
+# Features: Native compilation, Auto-bridge, Hybrid resolution
+# Author: Carlos Vinícius (CVFA)
+
+set -e
+
+# --- Configurations ---
+BREW_ROOT="$HOME/.tbrew"
+CELLAR="$BREW_ROOT/Cellar"
+CACHE_DIR="$HOME/.cache/tbrew"
+API_BASE="https://formulae.brew.sh/api"
+TERMUX_BIN="$PREFIX/bin"
+VISITED_FILE="$CACHE_DIR/.visited_deps"
+FORCE_NATIVE=false
+
+# Map Termux architecture to Homebrew nomenclature
+ARCH=$(uname -m)
+if [ "$ARCH" = "aarch64" ]; then
+    HB_ARCH="arm64_linux"
+elif [ "$ARCH" = "x86_64" ]; then
+    HB_ARCH="x86_64_linux"
+else
+    echo "Error: Architecture $ARCH is not supported."
+    exit 1
+fi
+
+# Parse arguments
+ARGS=()
+for arg in "$@"; do
+    if [ "$arg" = "--native" ]; then
+        FORCE_NATIVE=true
+    else
+        ARGS+=("$arg")
+    fi
+done
+set -- "${ARGS[@]}"
+
+# --- Dependency Check (Auto-Setup) ---
+check_deps() {
+    local missing=()
+    for cmd in curl jq tar patchelf; do
+        if ! command -v "$cmd" &> /dev/null; then
+            missing+=("$cmd")
+        fi
+    done
+    
+    if [ ${#missing[@]} -ne 0 ]; then
+        echo "✨ First run detected! Missing dependencies: ${missing[*]}"
+        echo "Running automatic setup..."
+        cmd_setup
+        echo "✅ Setup complete! Resuming..."
+        echo "----------------------------------------"
+    fi
+}
+
+# --- API Functions ---
+fetch_formula_info() {
+    local pkg="$1"
+    local response_file="$CACHE_DIR/api_response.json"
+    mkdir -p "$CACHE_DIR"
+    local http_code=$(curl -s -o "$response_file" -w "%{http_code}" "$API_BASE/formula/$pkg.json")
+    [ "$http_code" = "200" ] || return 1
+    cat "$response_file"
+}
+
+search_api() {
+    local query="$1"
+    local cache_file="$CACHE_DIR/formula_names.json"
+    mkdir -p "$CACHE_DIR"
+    if [ ! -f "$cache_file" ] || [ $(find "$cache_file" -mmin +1440 2>/dev/null) ]; then
+        echo "Updating package cache..."
+        curl -s "$API_BASE/formula.json" | jq -r '.[].name' > "$cache_file"
+    fi
+    grep -i "$query" "$cache_file"
+}
+
+# --- Download Helper (GHCR Auth) ---
+download_bottle() {
+    local url="$1" dest="$2"
+    if [[ "$url" == *"ghcr.io"* ]]; then
+        local repo=$(echo "$url" | sed -E 's|https://ghcr.io/v2/([^/]+/[^/]+/[^/]+)/.*|\1|')
+        local token=""
+        for i in 1 2 3; do
+            token=$(curl -s "https://ghcr.io/token?scope=repository:${repo}:pull" | jq -r '.token')
+            [ "$token" != "null" ] && [ -n "$token" ] && break
+            sleep 2
+        done
+        [ "$token" = "null" ] || [ -z "$token" ] && return 1
+        curl -L -H "Authorization: Bearer $token" -s -o "$dest" "$url"
+    else
+        curl -L -s -o "$dest" "$url"
+    fi
+}
+
+# --- Helper: Link libraries ---
+link_libraries() {
+    local pkg="$1"
+    local pkg_dir=$(ls -d "$CELLAR/$pkg"/* 2>/dev/null | head -n 1)
+    if [ -d "$pkg_dir/lib" ]; then
+        for lib_file in "$pkg_dir/lib"/*; do
+            [ -e "$lib_file" ] && ln -sf "$lib_file" "$BREW_ROOT/lib/" 2>/dev/null || true
+        done
+    fi
+}
+
+# --- Auto-Bridge (For glibc-runner bottles only) ---
+auto_bridge_missing_libs() {
+    local pkg="$1"
+    local pkg_dir=$(ls -d "$CELLAR/$pkg"/* 2>/dev/null | head -n 1)
+    local bin_dir="$pkg_dir/bin"
+    [ -d "$bin_dir" ] || return 0
+    
+    echo "  -> Scanning for missing native libraries to bridge..."
+    mkdir -p "$BREW_ROOT/lib"
+    for bin_file in "$bin_dir"/*; do
+        [ -x "$bin_file" ] || continue
+        local missing_libs=$(glibc-runner ldd "$bin_file" 2>/dev/null | grep "not found" | awk '{print $1}')
+        for lib in $missing_libs; do
+            if [[ "$lib" == libc.so* ]] || [[ "$lib" == libpthread.so* ]] || [[ "$lib" == libm.so* ]] || [[ "$lib" == libdl.so* ]] || [[ "$lib" == ld-linux* ]]; then
+                continue
+            fi
+            local native_path=$(find "$PREFIX/lib" -name "$lib" 2>/dev/null | head -n 1)
+            if [ -n "$native_path" ] && [ -f "$native_path" ]; then
+                ln -sf "$native_path" "$BREW_ROOT/lib/$lib"
+                echo "     [BRIDGED] $lib"
+            fi
+        done
+    done
+}
+
+# --- Build from Source (Universal + Lazy) ---
+build_from_source() {
+    local pkg="$1"
+    local info="$2"
+    local version=$(echo "$info" | jq -r '.versions.stable')
+    local install_dir="$CELLAR/$pkg/$version"
+    
+    local src_url=$(echo "$info" | jq -r '.urls.stable.url // empty')
+    if [ -z "$src_url" ]; then
+        echo "Error: No source URL available for $pkg."
+        return 1
+    fi
+    
+    mkdir -p "$install_dir"
+    local src_dir="$CACHE_DIR/src/$pkg-$version"
+    rm -rf "$src_dir"
+    mkdir -p "$src_dir"
+    
+    echo "  -> Downloading source code for $pkg v$version..."
+    local temp_tar="$CACHE_DIR/$pkg-$version-src.tar.gz"
+    curl -L -s -o "$temp_tar" "$src_url"
+    
+    echo "  -> Extracting source..."
+    tar -xzf "$temp_tar" -C "$src_dir" --strip-components=1 2>/dev/null || \
+    tar -xf "$temp_tar" -C "$src_dir" --strip-components=1 2>/dev/null || \
+    tar -xzf "$temp_tar" -C "$src_dir"
+    rm -f "$temp_tar"
+    
+    cd "$src_dir"
+    
+    # Base environment for all compilations
+    export CC=clang CXX=clang++
+    export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+    export CFLAGS="-I$PREFIX/include"
+    export LDFLAGS="-L$PREFIX/lib"
+    
+    echo "  -> Detecting build system..."
+    
+    # --- RUST (Lazy: only installs rust) ---
+    if [ -f "Cargo.toml" ]; then
+        echo "     [RUST] Cargo project detected."
+        if ! command -v cargo &> /dev/null; then
+            echo "     -> Installing Rust toolchain (this is a one-time download)..."
+            pkg install -y rust
+        fi
+        cargo install --path . --root "$install_dir" --locked 2>/dev/null || \
+        cargo install --path . --root "$install_dir"
+        
+    # --- GO (Lazy: only installs golang) ---
+    elif [ -f "go.mod" ]; then
+        echo "     [GO] Go module detected."
+        if ! command -v go &> /dev/null; then
+            echo "     -> Installing Go toolchain..."
+            pkg install -y golang
+        fi
+        mkdir -p "$install_dir/bin"
+        GOBIN="$install_dir/bin" go build -o "$install_dir/bin/$pkg" . 2>/dev/null || \
+        GOBIN="$install_dir/bin" go build -o "$install_dir/bin/$pkg" ./cmd/... 2>/dev/null || \
+        go build -o "$install_dir/bin/$pkg" .
+        
+    # --- NODE.JS (Lazy: only installs nodejs) ---
+    elif [ -f "package.json" ]; then
+        echo "     [NODE] Node.js package detected."
+        if ! command -v node &> /dev/null; then
+            echo "     -> Installing Node.js runtime..."
+            pkg install -y nodejs
+        fi
+        npm install --ignore-scripts=false --prefix "$install_dir" .
+        
+    # --- C/C++ Autotools (Lazy: clang + make + autotools) ---
+    elif [ -f "configure" ]; then
+        echo "     [C/C++] Autotools project detected."
+        for tool in clang make autoconf; do
+            command -v "$tool" &> /dev/null || pkg install -y clang make pkg-config autoconf automake libtool
+            break
+        done
+        ./configure --prefix="$install_dir" --host=$ARCH-linux-android
+        make -j$(nproc)
+        make install
+        
+    # --- C/C++ CMake (Lazy: clang + make + cmake) ---
+    elif [ -f "CMakeLists.txt" ]; then
+        echo "     [C/C++] CMake project detected."
+        if ! command -v cmake &> /dev/null; then
+            echo "     -> Installing CMake and compiler..."
+            pkg install -y clang make pkg-config cmake
+        fi
+        cmake -B build -DCMAKE_INSTALL_PREFIX="$install_dir" -DCMAKE_BUILD_TYPE=Release
+        cmake --build build -j$(nproc)
+        cmake --install build
+        
+# --- C/C++ Meson (Lazy: clang + make + python/pip + ninja) ---
+    elif [ -f "meson.build" ]; then
+        echo "     [C/C++] Meson project detected."
+        if ! command -v meson &> /dev/null; then
+            echo "     -> Installing Meson (via pip), Ninja and compiler..."
+            pkg install -y clang make pkg-config python python-pip ninja
+            pip install meson
+        fi
+        meson setup build --prefix="$install_dir"
+        ninja -C build
+        ninja -C build install
+        
+    # --- C/C++ Makefile (Lazy: clang + make only, the lightest!) ---
+    elif [ -f "Makefile" ] || [ -f "makefile" ]; then
+        echo "     [C/C++] Plain Makefile detected."
+        if ! command -v clang &> /dev/null; then
+            echo "     -> Installing compiler..."
+            pkg install -y clang make
+        fi
+        make PREFIX="$install_dir" -j$(nproc)
+        make PREFIX="$install_dir" install
+        
+    else
+        echo "Error: No supported build system found for $pkg."
+        echo "       Supported: Rust, Go, Node.js, C/C++ (Autotools/CMake/Meson/Make)"
+        rm -rf "$src_dir" "$install_dir"
+        return 1
+    fi
+    
+    cd ~
+    rm -rf "$src_dir"
+    
+    # Create NATIVE wrappers
+    local bin_dir="$install_dir/bin"
+    if [ -d "$bin_dir" ]; then
+        for bin_file in "$bin_dir"/*; do
+            if [ -f "$bin_file" ] && [ -x "$bin_file" ]; then
+                local bin_name=$(basename "$bin_file")
+                local real_bin=$(realpath "$bin_file")
+                cat <<EOF > "$TERMUX_BIN/$bin_name"
+#!/data/data/com.termux/files/usr/bin/bash
+exec "$real_bin" "\$@"
+EOF
+                chmod +x "$TERMUX_BIN/$bin_name"
+            fi
+        done
+        echo "  -> Native wrappers created."
+    fi
+}
+
+# --- Core: Download Bottle (glibc-runner) ---
+download_and_install_bottle() {
+    local pkg="$1" info="$2"
+    local version=$(echo "$info" | jq -r '.versions.stable')
+    local install_dir="$CELLAR/$pkg/$version"
+    local url=$(echo "$info" | jq -r ".bottle.stable.files.$HB_ARCH.url // .bottle.stable.files.all.url // empty")
+    
+    [ -z "$url" ] && return 1
+    
+    mkdir -p "$install_dir"
+    echo "  -> Downloading pre-compiled bottle for $pkg v$version..."
+    local temp_tar="$CACHE_DIR/$pkg-$version.tar.gz"
+    mkdir -p "$CACHE_DIR"
+    download_bottle "$url" "$temp_tar"
+    
+    if ! file "$temp_tar" | grep -q "gzip"; then rm -f "$temp_tar"; return 1; fi
+    
+    tar -xzf "$temp_tar" -C "$install_dir" --strip-components=2 2>/dev/null || \
+    tar -xzf "$temp_tar" -C "$install_dir" --strip-components=1 2>/dev/null || \
+    tar -xzf "$temp_tar" -C "$install_dir"
+    rm -f "$temp_tar"
+    
+    mkdir -p "$BREW_ROOT/lib"
+    link_libraries "$pkg"
+    auto_bridge_missing_libs "$pkg"
+    
+    local rpath="$install_dir/lib:$BREW_ROOT/lib:$PREFIX/lib"
+    local bin_dir="$install_dir/bin"
+    
+    [ -d "$bin_dir" ] && for bin_file in "$bin_dir"/*; do
+        [ -f "$bin_file" ] && [ -x "$bin_file" ] && file "$bin_file" | grep -q "ELF" && \
+        patchelf --set-rpath "$rpath" "$bin_file" 2>/dev/null || true
+    done
+    
+    [ -d "$install_dir/lib" ] && for lib_file in "$install_dir/lib"/*.so*; do
+        [ -f "$lib_file" ] && file "$lib_file" | grep -q "ELF" && \
+        patchelf --set-rpath "$rpath" "$lib_file" 2>/dev/null || true
+    done
+    
+    [ -d "$bin_dir" ] && for bin_file in "$bin_dir"/*; do
+        if [ -f "$bin_file" ] && [ -x "$bin_file" ]; then
+            local bin_name=$(basename "$bin_file")
+            cat <<EOF > "$TERMUX_BIN/$bin_name"
+#!/data/data/com.termux/files/usr/bin/bash
+export LD_LIBRARY_PATH="$install_dir/lib:$BREW_ROOT/lib:$PREFIX/lib:\${LD_LIBRARY_PATH:-}"
+exec glibc-runner "$bin_file" "\$@"
+EOF
+            chmod +x "$TERMUX_BIN/$bin_name"
+        fi
+    done
+}
+
+# --- Recursive Dependency Resolver ---
+install_package_recursive() {
+    local pkg="$1"
+    grep -q "^$pkg$" "$VISITED_FILE" 2>/dev/null && return 0
+    echo "$pkg" >> "$VISITED_FILE"
+
+    if [ -d "$CELLAR/$pkg" ]; then
+        echo "  -> $pkg is already installed."
+        return 0
+    fi
+
+    if apt-cache madison "$pkg" 2>/dev/null | grep -q .; then
+        echo "  -> $pkg found in Termux APT. Installing natively..."
+        pkg install -y "$pkg" &> /dev/null && return 0
+    fi
+
+    echo "Fetching info for $pkg from Homebrew..."
+    local info=$(fetch_formula_info "$pkg")
+    [ $? -ne 0 ] && echo "Error: Package '$pkg' not found." && return 1
+
+    local deps=$(echo "$info" | jq -r '.dependencies[]? // empty')
+    [ -n "$deps" ] && for dep in $deps; do install_package_recursive "$dep"; done
+
+    local url=$(echo "$info" | jq -r ".bottle.stable.files.$HB_ARCH.url // .bottle.stable.files.all.url // empty")
+    
+    if [ -z "$url" ]; then
+        if [ "$FORCE_NATIVE" = true ]; then
+            echo "  -> No bottle available. Building from source natively..."
+            build_from_source "$pkg" "$info"
+        else
+            echo "  -> No pre-compiled binary (bottle) available for $HB_ARCH."
+            read -p "  -> Do you want to compile from source natively? (y/N) " answer
+            if [[ "$answer" =~ ^[Yy]$ ]]; then
+                build_from_source "$pkg" "$info"
+            else
+                echo "  -> Installation skipped."
+                return 1
+            fi
+        fi
+    else
+        download_and_install_bottle "$pkg" "$info"
+    fi
+    
+    echo "  -> $pkg installed successfully."
+}
+
+# --- CLI Commands ---
+cmd_setup() {
+    pkg install -y glibc-repo &> /dev/null
+    pkg update &> /dev/null
+    pkg install -y curl jq tar patchelf glibc-runner &> /dev/null
+}
+
+cmd_install() {
+    [ -z "$1" ] && echo "Usage: brew install <package> [--native]" && return 1
+    mkdir -p "$CACHE_DIR"
+    > "$VISITED_FILE"
+    trap 'rm -f "$VISITED_FILE"' EXIT
+    echo "Starting installation of $1..."
+    install_package_recursive "$1"
+    echo "All done!"
+}
+
+cmd_upgrade() {
+    [ ! -d "$CELLAR" ] && echo "No packages installed." && return 0
+    echo "Checking for updates..."
+    for pkg_dir in "$CELLAR"/*; do
+        [ -d "$pkg_dir" ] || continue
+        local pkg=$(basename "$pkg_dir")
+        local current_version=$(ls "$pkg_dir" | head -n 1)
+        local info=$(fetch_formula_info "$pkg")
+        [ $? -ne 0 ] && continue
+        local latest_version=$(echo "$info" | jq -r '.versions.stable')
+        if [ "$current_version" != "$latest_version" ]; then
+            echo "Upgrading $pkg to $latest_version..."
+            cmd_uninstall "$pkg" &> /dev/null
+            cmd_install "$pkg"
+        fi
+    done
+}
+
+cmd_uninstall() {
+    [ -z "$1" ] && echo "Usage: brew uninstall <package>" && return 1
+    [ ! -d "$CELLAR/$1" ] && echo "Not installed." && return 1
+    grep -rl "$CELLAR/$1" "$TERMUX_BIN" 2>/dev/null | xargs rm -f
+    rm -rf "$CELLAR/$1"
+    echo "$1 uninstalled."
+}
+
+cmd_list() { [ -d "$CELLAR" ] && ls "$CELLAR" || echo "Empty."; }
+cmd_info() {
+    local info=$(fetch_formula_info "$1")
+    [ $? -ne 0 ] && echo "Not found." && return 1
+    echo "$(echo "$info" | jq -r '.name'): $(echo "$info" | jq -r '.desc')"
+    echo "Version: $(echo "$info" | jq -r '.versions.stable')"
+}
+cmd_search() { search_api "$1"; }
+cmd_bridge() {
+    echo "Rebuilding bridge..."
+    find "$BREW_ROOT/lib" -xtype l -delete 2>/dev/null || true
+    for pkg_dir in "$CELLAR"/*; do
+        [ -d "$pkg_dir" ] || continue
+        link_libraries "$(basename "$pkg_dir")"
+        auto_bridge_missing_libs "$(basename "$pkg_dir")"
+    done
+    echo "Done."
+}
+cmd_cleanup() { rm -rf "$CACHE_DIR"; echo "Cleaned."; }
+
+# --- Main Menu ---
+[ "$1" != "setup" ] && check_deps
+
+case "$1" in
+    setup) cmd_setup ;;
+    install) cmd_install "$2" ;;
+    upgrade) cmd_upgrade ;;
+    uninstall|remove) cmd_uninstall "$2" ;;
+    list|ls) cmd_list ;;
+    info) cmd_info "$2" ;;
+    search) cmd_search "$2" ;;
+    bridge) cmd_bridge ;;
+    cleanup) cmd_cleanup ;;
+    *)
+        echo "tbrew: Hybrid Homebrew/APT client for Termux"
+        echo "Usage: brew <command> [package] [--native]"
+        echo "Commands: install, upgrade, uninstall, list, info, search, bridge, cleanup, setup"
+        echo "Flag: --native (Forces native compilation from source, bypassing glibc-runner)"
+        ;;
+esac
